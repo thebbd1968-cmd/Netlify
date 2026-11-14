@@ -39,7 +39,6 @@ export default function PricingPage() {
         'Advanced analytics & reports',
         'Portfolio tracking',
         'AI-powered nurture sequences',
-        'Priority email support',
       ],
     },
     {
@@ -52,9 +51,7 @@ export default function PricingPage() {
         'Unlimited seats',
         'Everything in Professional',
         'White-label / custom branding',
-        'Priority phone & chat support',
         'Custom integrations (MLS, Zapier)',
-        'Dedicated account manager',
       ],
     },
   ]
