@@ -75,6 +75,79 @@ const HOP_BY_HOP = new Set([
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const NO_CACHE = "no-cache";
 
+// ── Backend supervision ─────────────────────────────────────────────────────
+// Nothing else watches the FastAPI backend: the platform supervises this server
+// on :3000 and nothing else, so after a machine restart the site comes back with
+// every /api/* call answering 502 until someone starts uvicorn by hand. So this
+// server checks the backend's /health on startup and every 30s, and starts the
+// backend only when that check does not answer. A healthy backend is never
+// killed or duplicated.
+const HEALTH_URL = `${BACKEND}/health`;
+const BACKEND_DIR = resolve(SITE_DIR, "../backend");
+const BACKEND_PYTHON = resolve(SITE_DIR, "../venv/bin/python");
+const BACKEND_LOG = resolve(SITE_DIR, "../backend.log");
+const HEALTH_INTERVAL_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 5_000;
+// A backend that is booting is not healthy yet. Without a cooldown every tick
+// would spawn another uvicorn and they would fight over :8000.
+const SPAWN_COOLDOWN_MS = 60_000;
+
+let lastSpawnAt = 0;
+let checking = false;
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+async function backendHealthy(): Promise<boolean> {
+  try {
+    const res = await fetch(HEALTH_URL, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+    return res.ok;
+  } catch {
+    // Connection refused, DNS hiccup, timeout: all mean "not answering".
+    return false;
+  }
+}
+
+function startBackend(): void {
+  // setsid puts uvicorn in its own session, so it outlives this server being
+  // replaced by the next publish, and `>>` appends to one shared log.
+  const command =
+    `exec ${shellQuote(BACKEND_PYTHON)} -m uvicorn app.main:app ` +
+    `--host 0.0.0.0 --port 8000 >> ${shellQuote(BACKEND_LOG)} 2>&1`;
+  try {
+    const child = Bun.spawn({
+      cmd: ["setsid", "sh", "-c", command],
+      cwd: BACKEND_DIR,
+      env: process.env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    child.unref();
+    console.log(`backend not answering on ${HEALTH_URL} — started uvicorn (pid ${String(child.pid)})`);
+  } catch (err) {
+    console.error(`failed to start backend: ${(err as Error).message}`);
+  }
+}
+
+// Fire-and-forget by design: the check runs off the request path, so a slow or
+// dead backend never delays a page or API call.
+async function ensureBackend(): Promise<void> {
+  if (checking) return;
+  checking = true;
+  try {
+    if (await backendHealthy()) return;
+    if (Date.now() - lastSpawnAt < SPAWN_COOLDOWN_MS) return;
+    lastSpawnAt = Date.now();
+    startBackend();
+  } catch (err) {
+    console.error(`backend check failed: ${(err as Error).message}`);
+  } finally {
+    checking = false;
+  }
+}
+
 function resolveIn(base: string, pathname: string): string | null {
   let decoded: string;
   try {
@@ -209,3 +282,7 @@ console.log(`team-site serving on http://${HOST}:${String(PORT)}`);
 console.log(`  site build:  ${CLIENT_DIR}`);
 console.log(`  app build:   ${APP_DIR}`);
 console.log(`  api backend: ${BACKEND}`);
+
+// Supervise the backend: once now, then every 30s, for the life of this server.
+void ensureBackend();
+setInterval(() => void ensureBackend(), HEALTH_INTERVAL_MS);
